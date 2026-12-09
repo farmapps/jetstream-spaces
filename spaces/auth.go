@@ -188,6 +188,8 @@ func (c *Client) ExchangeCredential(ctx context.Context, ref syntax.SpaceRef, de
 
 // PublicRead reports whether ref's host serves a member policy that lets
 // anyone read the space, so ExchangeCredential needs no delegation token.
+// Hosts may refuse getSpace to anyone but the space authority; the error is
+// then the host's (e.g. 401 AuthMissing), and the policy is unknown.
 func (c *Client) PublicRead(ctx context.Context, ref syntax.SpaceRef) (bool, error) {
 	host, err := c.ResolveSpaceHost(ctx, ref)
 	if err != nil {

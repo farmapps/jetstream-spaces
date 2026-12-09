@@ -92,6 +92,7 @@ type authorizationFixture struct {
 	credentialOverride                                 *string
 	rejectReads                                        bool
 	publicRead                                         bool
+	getSpaceStatus                                     int // getSpace refuses unauthenticated callers with this status
 	app                                                appCaller
 	serial                                             int
 	delegations                                        map[string]bool
@@ -262,6 +263,11 @@ func (f *authorizationFixture) serveHTTP(w http.ResponseWriter, r *http.Request)
 			_ = json.NewEncoder(w).Encode(atproto.SpaceAuthorizeSpaceSync_Output{Credential: credential})
 			return
 		}
+		if err == nil && input.DelegationToken == nil && f.getSpaceStatus != 0 {
+			// The policy was hidden, so the daemon tried without a delegation.
+			authorizationFixtureError(w, 403, "NotAuthorized")
+			return
+		}
 		if err != nil || input.DelegationToken == nil {
 			f.t.Error("credential issuance omitted delegation body")
 			authorizationFixtureError(w, 400, "InvalidRequest")
@@ -346,6 +352,10 @@ func (f *authorizationFixture) serveHTTP(w http.ResponseWriter, r *http.Request)
 		f.credentialKeys[credential] = boundKey
 		_ = json.NewEncoder(w).Encode(atproto.SpaceAuthorizeSpaceSync_Output{Credential: credential})
 	case "/xrpc/com.atproto.space.getSpace":
+		if f.getSpaceStatus != 0 {
+			authorizationFixtureError(w, f.getSpaceStatus, "AuthMissing")
+			return
+		}
 		_ = json.NewEncoder(w).Encode(atproto.SpaceGetSpace_Output{Space: r.URL.Query().Get("space"), Policy: &atproto.SpaceGetSpace_Output_Policy{MemberspacePolicy: &atproto.MemberspacePolicy{PublicRead: &f.publicRead}}})
 	case "/xrpc/com.atproto.space.listWriters", "/xrpc/com.atproto.space.getRepo", "/xrpc/com.atproto.space.listRepoOps":
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Atproto-Space-Credential ") {
@@ -965,6 +975,41 @@ func TestAuthorizationAcceptancePublicReadSkipsDelegation(t *testing.T) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	require.Zero(t, f.providerCalls, "app was asked for a delegation for a public space")
+}
+
+// Hosts may serve getSpace only to the space authority: with the policy
+// hidden, the daemon tries without a delegation first.
+func TestAuthorizationAcceptancePublicReadHiddenPolicy(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := newAuthorizationFixture(t, "com.example.board")
+	f.publicRead = true
+	f.getSpaceStatus = 401
+	f.providerStatus = 500
+	_, runtime, _ := startAuthorizationFixture(t, ctx, f, t.TempDir(), "fixture-broker")
+	waitAuthorizationState(t, ctx, runtime, "authorized")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Zero(t, f.providerCalls, "app was asked for a delegation for a public space")
+}
+
+// A hidden policy of a space that is not public: the host refuses the
+// exchange without a delegation, and the daemon asks the app.
+func TestAuthorizationAcceptanceHiddenPolicyFallsBack(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := newAuthorizationFixture(t, "com.example.board")
+	f.getSpaceStatus = 401
+	_, runtime, _ := startAuthorizationFixture(t, ctx, f, t.TempDir(), "fixture-broker")
+	waitAuthorizationState(t, ctx, runtime, "authorized")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.NotZero(t, f.providerCalls, "app was not asked for a delegation")
+	require.Equal(t, 2, f.exchanges, "want one exchange without and one with a delegation")
 }
 
 type publicReadBackend struct {

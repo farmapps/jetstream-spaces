@@ -129,6 +129,21 @@ func (w *worker) stop(state string) error {
 	return sourceFailure(failure)
 }
 
+// policyHidden reports whether getSpace failed because the host serves the
+// policy only to authenticated callers (the lexicon requires auth as the space
+// authority), so whether the space is publicly readable is unknown.
+func policyHidden(err error) bool {
+	switch status := httpStatus(err); {
+	case status == http.StatusUnauthorized || status == http.StatusForbidden:
+		return true
+	}
+	switch apiErrorName(err) {
+	case "AuthMissing", "AuthenticationRequired", errNotAuthorized:
+		return true
+	}
+	return false
+}
+
 func validAuthorization(value *Authorization, ref syntax.SpaceRef, excluded []string) bool {
 	if value == nil || value.Space != ref || value.GrantID == "" || !utf8.ValidString(value.GrantID) || utf8.RuneCountInString(value.GrantID) > 256 || len(value.DelegationToken) > 8192 || len(value.ClientAttestation) > 8192 {
 		return false
@@ -180,9 +195,15 @@ func (w *worker) acquire(parent context.Context) (retErr error) {
 	}
 	w.mu.Unlock()
 	// A publicly readable space needs no delegation, so the app is not asked.
+	// Hosts may serve getSpace only to the space authority: when the policy is
+	// hidden, try without a delegation first and fall back to the app if the
+	// host refuses.
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
-	public, _ := w.manager.opts.Client.PublicRead(ctx, w.ref)
+	public, policyErr := w.manager.opts.Client.PublicRead(ctx, w.ref)
 	cancel()
+	if policyErr != nil && policyHidden(policyErr) {
+		public = true
+	}
 	excluded := make([]string, 0, 5)
 	invalid, notAuthorized, invalidDelegation, deleted, exchanges := 0, 0, 0, 0, 0
 	for {
@@ -321,9 +342,14 @@ func (w *worker) acquire(parent context.Context) (retErr error) {
 		}
 		if public {
 			// The host wants a delegation after all: fall back to app grants.
+			// SpaceNotFound may stand in for a refusal.
 			public = false
+			switch status := httpStatus(err); {
+			case status == http.StatusUnauthorized || status == http.StatusForbidden:
+				continue
+			}
 			switch apiErrorName(err) {
-			case errUserNotAuthorized, errAppNotAuthorized, errNotAuthorized, errInvalidDelegation:
+			case errUserNotAuthorized, errAppNotAuthorized, errNotAuthorized, errInvalidDelegation, errSpaceNotFound:
 				continue
 			}
 		}
