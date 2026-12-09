@@ -129,6 +129,8 @@ The daemon restarts pagination rather than accepting a partial stale catalogue. 
 
 Exclusions apply only to the current acquisition attempt. Never permanently disable a grant because it appears here.
 
+The daemon does not send this request for a space whose `com.atproto.memberspace.policy` has `publicRead: true`, because it can obtain that credential without a delegation. It sends the request only if the space host refuses that exchange or the policy check fails. A client must not depend on receiving `getAuthorization` for every managed space. To stop synchronization of a public space, remove it from the catalogue. See [publicly readable spaces](JETSTREAM_SPACES_APP_GUIDE.md#publicly-readable-spaces).
+
 The returned `space` matches the request. `delegationToken` is fresh, nonempty UTF-8 with at most 8192 bytes. `grantId` is a nonempty UTF-8 consent identifier with at most 256 Unicode code points. Keep it stable across token refresh, but replace it after new consent. Public OAuth clients omit `clientAttestation`. Confidential clients provide a fresh UTF-8 attestation for the space authority, with at most 8192 bytes. Private signing keys remain in the app.
 
 The raw authorization `params` object cannot exceed 16 KiB. The encoded authorization `result` object cannot exceed 64 KiB. These method limits apply in addition to the whole-message limit.

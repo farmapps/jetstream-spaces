@@ -186,6 +186,21 @@ func (c *Client) ExchangeCredential(ctx context.Context, ref syntax.SpaceRef, de
 	return &Credential{token: out.Credential, signer: signer, spaceRev: revision}, nil
 }
 
+// PublicRead reports whether ref's host serves a member policy that lets
+// anyone read the space, so ExchangeCredential needs no delegation token.
+func (c *Client) PublicRead(ctx context.Context, ref syntax.SpaceRef) (bool, error) {
+	host, err := c.ResolveSpaceHost(ctx, ref)
+	if err != nil {
+		return false, err
+	}
+	out, err := atproto.SpaceGetSpace(ctx, c.apiClient(host, nil), ref.String())
+	if err != nil {
+		return false, err
+	}
+	policy := out.Policy
+	return policy != nil && policy.MemberspacePolicy != nil && policy.MemberspacePolicy.PublicRead != nil && *policy.MemberspacePolicy.PublicRead, nil
+}
+
 // NewSpaceURI constructs a complete record address from validated components.
 func NewSpaceURI(space syntax.SpaceRef, repo syntax.DID, collection syntax.NSID, rkey syntax.RecordKey) syntax.SpaceURI {
 	return syntax.SpaceURI(fmt.Sprintf("%s/%s/%s/%s", space, repo, collection, rkey))

@@ -217,6 +217,8 @@ func TestWorkerRenewsRegistrationAndCredentialWithoutReplacingInFlightHandle(t *
 				return
 			}
 			_, _ = w.Write([]byte(`{"repos":[]}`))
+		case "/xrpc/com.atproto.space.getSpace":
+			w.WriteHeader(404)
 		default:
 			t.Errorf("unexpected renewal operation %s", r.URL.Path)
 			w.WriteHeader(404)

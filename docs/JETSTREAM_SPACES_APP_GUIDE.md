@@ -283,6 +283,12 @@ Public clients omit `clientAttestation`. Confidential clients publish their publ
 
 Choose the OAuth profile that fits the app rather than switching profiles just to run jetstream-spaces. Neither profile guarantees indefinite synchronization: the authorization server controls session lifetimes, and user revocation still ends access.
 
+### Publicly readable spaces
+
+Before each credential acquisition or renewal, the daemon calls `com.atproto.space.getSpace` on the space host without authentication. If the space uses a `com.atproto.memberspace.policy` with `publicRead: true`, the daemon calls `authorizeSpaceSync` without a delegation token and does not send `getAuthorization` to the app. If the host refuses that exchange as unauthorized, or `getSpace` fails or reports another policy, the daemon requests authorization from the app as usual.
+
+For a publicly readable space, the catalogue is therefore the only app-side control over synchronization. Logout, grant revocation, scope narrowing, and provider refusals do not stop it. To stop following a public space, remove it from the catalogue. The daemon checks the policy again at every renewal, so a space that stops being publicly readable returns to delegated authorization.
+
 ## 6. Receive authority notifications directly
 
 The daemon exposes `com.atproto.space.confirmRegistration` and `com.atproto.space.notifySpaceUpdate` on its public listener. The app does not forward these callbacks. Configure public HTTPS routing before authorization so that the authority can confirm registration.

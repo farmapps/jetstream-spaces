@@ -26,6 +26,7 @@ import (
 	"github.com/bluesky-social/indigo/atproto/identity"
 	"github.com/bluesky-social/indigo/atproto/spaces/lthash"
 	"github.com/bluesky-social/indigo/atproto/syntax"
+	"github.com/bluesky-social/jetstream-spaces/appclient"
 	jetstreamspacesapi "github.com/bluesky-social/jetstream-spaces/internal/api/jetstreamspaces"
 	"github.com/bluesky-social/jetstream-spaces/internal/testhttp"
 	jetstream "github.com/bluesky-social/jetstream-spaces/jetstream"
@@ -90,6 +91,8 @@ type authorizationFixture struct {
 	credentialLifetime                                 time.Duration
 	credentialOverride                                 *string
 	rejectReads                                        bool
+	publicRead                                         bool
+	app                                                appCaller
 	serial                                             int
 	delegations                                        map[string]bool
 	credentialKeys                                     map[string]atcrypto.PublicKey
@@ -252,7 +255,14 @@ func (f *authorizationFixture) serveHTTP(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		var input atproto.SpaceAuthorizeSpaceSync_Input
-		if err := json.NewDecoder(r.Body).Decode(&input); err != nil || input.DelegationToken == nil {
+		err := json.NewDecoder(r.Body).Decode(&input)
+		if err == nil && input.DelegationToken == nil && f.publicRead {
+			credential := f.signedToken(f.authorityKey, jwt.MapClaims{"exp": time.Now().Add(f.credentialLifetime).Unix(), "jti": fmt.Sprint(f.exchanges), "space": input.Space})
+			f.credentialKeys[credential], _ = atcrypto.ParsePublicDIDKey(input.CredentialKey)
+			_ = json.NewEncoder(w).Encode(atproto.SpaceAuthorizeSpaceSync_Output{Credential: credential})
+			return
+		}
+		if err != nil || input.DelegationToken == nil {
 			f.t.Error("credential issuance omitted delegation body")
 			authorizationFixtureError(w, 400, "InvalidRequest")
 			return
@@ -335,6 +345,8 @@ func (f *authorizationFixture) serveHTTP(w http.ResponseWriter, r *http.Request)
 		credential := f.signedToken(f.authorityKey, jwt.MapClaims{"exp": time.Now().Add(f.credentialLifetime).Unix(), "jti": fmt.Sprint(f.exchanges), "space": input.Space})
 		f.credentialKeys[credential] = boundKey
 		_ = json.NewEncoder(w).Encode(atproto.SpaceAuthorizeSpaceSync_Output{Credential: credential})
+	case "/xrpc/com.atproto.space.getSpace":
+		_ = json.NewEncoder(w).Encode(atproto.SpaceGetSpace_Output{Space: r.URL.Query().Get("space"), Policy: &atproto.SpaceGetSpace_Output_Policy{MemberspacePolicy: &atproto.MemberspacePolicy{PublicRead: &f.publicRead}}})
 	case "/xrpc/com.atproto.space.listWriters", "/xrpc/com.atproto.space.getRepo", "/xrpc/com.atproto.space.listRepoOps":
 		if !strings.HasPrefix(r.Header.Get("Authorization"), "Atproto-Space-Credential ") {
 			f.t.Error("wrong credential authorization scheme")
@@ -422,7 +434,11 @@ func startAuthorizationFixture(t *testing.T, ctx context.Context, f *authorizati
 	root, _ := url.Parse(f.server.URL)
 	authorization, err := testHTTPAuthorizationSource(root, broker)
 	require.NoError(t, err)
-	manager, err := New(Options{PublicOrigin: "https://host.example", Authorization: authorization, Directory: f.directory, Client: spaces.NewClient(spaces.ClientOptions{Directory: f.directory, HTTPClient: DefaultHTTPClient(true)}), App: testAppCaller{root: f.server.URL}, PublicJetstreamURL: publicAccountFeedFixture(t, public), DataDir: dir, AllowLoopback: true, Diagnostics: &f.logs, ReconcileInterval: time.Hour, MaxConcurrentSpaces: 4, MaxAcquisitionsPerSecond: f.maxAcquisitionsPerSecond, RelayOnly: f.relayOnly})
+	var app appCaller = testAppCaller{root: f.server.URL}
+	if f.app != nil {
+		app, authorization = f.app, nil
+	}
+	manager, err := New(Options{PublicOrigin: "https://host.example", Authorization: authorization, Directory: f.directory, Client: spaces.NewClient(spaces.ClientOptions{Directory: f.directory, HTTPClient: DefaultHTTPClient(true)}), App: app, PublicJetstreamURL: publicAccountFeedFixture(t, public), DataDir: dir, AllowLoopback: true, Diagnostics: &f.logs, ReconcileInterval: time.Hour, MaxConcurrentSpaces: 4, MaxAcquisitionsPerSecond: f.maxAcquisitionsPerSecond, RelayOnly: f.relayOnly})
 	require.NoError(t, err)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -934,4 +950,64 @@ func TestAuthorizationAcceptanceMalformedCredentialResponse(t *testing.T) {
 			require.False(t, exchanges != 1 || reads != 0, "invalid credential was retried or used: exchanges=%d reads=%d", exchanges, reads)
 		})
 	}
+}
+
+func TestAuthorizationAcceptancePublicReadSkipsDelegation(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := newAuthorizationFixture(t, "com.example.board")
+	f.publicRead = true
+	f.providerStatus = 500
+	_, runtime, _ := startAuthorizationFixture(t, ctx, f, t.TempDir(), "fixture-broker")
+	waitAuthorizationState(t, ctx, runtime, "authorized")
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	require.Zero(t, f.providerCalls, "app was asked for a delegation for a public space")
+}
+
+type publicReadBackend struct {
+	t      *testing.T
+	spaces []syntax.SpaceRef
+}
+
+func (b publicReadBackend) ListManagedSpaces(context.Context) ([]syntax.SpaceRef, error) {
+	return b.spaces, nil
+}
+
+func (b publicReadBackend) Authorize(context.Context, appclient.AuthorizationRequest, func(appclient.Authorization) error) error {
+	b.t.Error("appclient was asked to authorize a public space")
+	return appclient.ErrNoEligibleGrant
+}
+
+func TestAuthorizationAcceptancePublicReadOverAppclient(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	f := newAuthorizationFixture(t, "com.example.board")
+	f.publicRead = true
+	connected := make(chan struct{}, 1)
+	broker, err := newAppBroker("fixture-broker", nil, func() {
+		select {
+		case connected <- struct{}{}:
+		default:
+		}
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = broker.Close() })
+	server := httptest.NewServer(broker)
+	t.Cleanup(server.Close)
+	client, err := appclient.New(appclient.Config{SyncURL: server.URL, BrokerSecret: "fixture-broker", Backend: publicReadBackend{t: t, spaces: f.refs}})
+	require.NoError(t, err)
+	go func() { _ = client.Run(ctx) }()
+	select {
+	case <-connected:
+	case <-ctx.Done():
+		t.Fatal("appclient did not connect")
+	}
+	f.app = broker
+	_, runtime, _ := startAuthorizationFixture(t, ctx, f, t.TempDir(), "fixture-broker")
+	waitAuthorizationState(t, ctx, runtime, "authorized")
 }

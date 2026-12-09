@@ -51,6 +51,10 @@ func TestDeletionHintRequiresAuthorityConfirmationWithoutOAuthGrant(t *testing.T
 	var deleted atomic.Bool
 	var probes atomic.Int32
 	authority := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/xrpc/com.atproto.space.getSpace" {
+			w.WriteHeader(404)
+			return
+		}
 		assert.Equal(t, "/xrpc/com.atproto.space.authorizeSpaceSync", r.URL.Path)
 		var input map[string]any
 		assert.NoError(t, json.NewDecoder(r.Body).Decode(&input))

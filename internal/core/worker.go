@@ -179,12 +179,19 @@ func (w *worker) acquire(parent context.Context) (retErr error) {
 		w.authorization = authStatePending
 	}
 	w.mu.Unlock()
+	// A publicly readable space needs no delegation, so the app is not asked.
+	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
+	public, _ := w.manager.opts.Client.PublicRead(ctx, w.ref)
+	cancel()
 	excluded := make([]string, 0, 5)
 	invalid, notAuthorized, invalidDelegation, deleted, exchanges := 0, 0, 0, 0, 0
 	for {
 		ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 		providerStart := time.Now()
-		proof, err := w.manager.opts.Authorization(ctx, AuthorizationRequest{Space: w.ref, ExcludeGrantIDs: slices.Clone(excluded)})
+		proof, err := &Authorization{Space: w.ref}, error(nil)
+		if !public {
+			proof, err = w.manager.opts.Authorization(ctx, AuthorizationRequest{Space: w.ref, ExcludeGrantIDs: slices.Clone(excluded)})
+		}
 		if err == nil {
 			err = ctx.Err()
 		}
@@ -228,8 +235,10 @@ func (w *worker) acquire(parent context.Context) (retErr error) {
 			w.manager.providerResult(state, providerStart)
 			return w.stop(state)
 		}
-		w.manager.providerResult("", providerStart)
-		if !validAuthorization(proof, w.ref, excluded) || !w.manager.consumeProof(proof) {
+		if !public {
+			w.manager.providerResult("", providerStart)
+		}
+		if !public && (!validAuthorization(proof, w.ref, excluded) || !w.manager.consumeProof(proof)) {
 			invalid++
 			if invalid < 3 {
 				continue
@@ -309,6 +318,14 @@ func (w *worker) acquire(parent context.Context) (retErr error) {
 		}
 		if errors.Is(err, spaces.ErrInvalidCredentialResponse) {
 			return w.stop(authStateCredentialInvalid)
+		}
+		if public {
+			// The host wants a delegation after all: fall back to app grants.
+			public = false
+			switch apiErrorName(err) {
+			case errUserNotAuthorized, errAppNotAuthorized, errNotAuthorized, errInvalidDelegation:
+				continue
+			}
 		}
 		state, again := authStateAuthorityRefused, false
 		switch apiErrorName(err) {
