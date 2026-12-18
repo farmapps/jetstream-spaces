@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bluesky-social/indigo/api/agnostic"
 	"github.com/bluesky-social/indigo/api/atproto"
@@ -87,6 +88,7 @@ type authorizationFixture struct {
 	invalidResponses                                   int
 	shortDelegations                                   int
 	authorityErrors                                    []string
+	authorityMessage                                   string
 	authorityStatus                                    int
 	credentialLifetime                                 time.Duration
 	credentialOverride                                 *string
@@ -339,6 +341,12 @@ func (f *authorizationFixture) serveHTTP(w http.ResponseWriter, r *http.Request)
 			status := f.authorityStatus
 			if status == 0 {
 				status = 403
+			}
+			if f.authorityMessage != "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				_ = json.NewEncoder(w).Encode(map[string]string{"error": name, "message": f.authorityMessage})
+				return
 			}
 			authorizationFixtureError(w, status, name)
 			return
@@ -650,6 +658,39 @@ func TestAuthorizationAcceptanceAuthorityErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An operator must see why the host refused (here an expired client
+// attestation), not only the state; a token the host echoes stays out.
+func TestAuthorizationAcceptanceLogsHostCause(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	token := "eyJhbGciOiJFUzI1NiJ9.eyJpc3MiOiJodHRwczovL2FwcC5leGFtcGxlIn0.c2lnbmF0dXJlLXZhbHVlLWhlcmU"
+	f := newAuthorizationFixture(t, "com.example.board")
+	f.authorityErrors = []string{"InvalidClientAttestation"}
+	f.authorityStatus = 400
+	f.authorityMessage = "client attestation expired at 2026-12-18T10:00:00Z\n(attestation " + token + ")"
+	f.secrets = append(f.secrets, token)
+	_, runtime, _ := startAuthorizationFixture(t, ctx, f, t.TempDir(), "fixture-broker")
+	status := waitAuthorizationState(t, ctx, runtime, "attestationInvalid")
+	logs := f.logs.String()
+	require.Contains(t, logs, "space authorization stopped")
+	require.Contains(t, logs, "InvalidClientAttestation")
+	require.Contains(t, logs, "client attestation expired at 2026-12-18T10:00:00Z (attestation [redacted])")
+	encoded, _ := json.Marshal(status)
+	f.assertRedacted(t, string(encoded))
+}
+
+func TestRedactHostText(t *testing.T) {
+	t.Parallel()
+
+	require.Equal(t, "bad proof [redacted] here", redactHostText("bad proof   aaaaaaaa.bbbbbbbb.cccccccc\nhere"))
+	require.Equal(t, "opaque [redacted]", redactHostText("opaque "+strings.Repeat("Ab0+", 12)))
+	require.Equal(t, "clock skew of 301s", redactHostText("clock skew of 301s"))
+	long := redactHostText(strings.Repeat("word ", 100))
+	require.Equal(t, 201, utf8.RuneCountInString(long))
 }
 
 func TestAuthorizationAcceptanceInvalidProofsAndBroker(t *testing.T) {

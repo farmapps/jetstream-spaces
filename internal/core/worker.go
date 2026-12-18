@@ -5,7 +5,9 @@ import (
 	"errors"
 	"math/rand/v2"
 	"net/http"
+	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -108,6 +110,42 @@ func (m *Manager) providerResult(state string, start time.Time) {
 }
 
 func (w *worker) stop(state string) error {
+	return w.stopFor(state, nil)
+}
+
+// hostCause describes why the space host refused: its error name, HTTP status
+// and message, so an operator sees the cause (an expired client attestation, a
+// clock skew, ...) and not only the state. The message is the host's text:
+// shortened, on one line, and with anything shaped like a token (a JWT, a long
+// opaque string) replaced, so no authorization material reaches the logs.
+func hostCause(err error) []any {
+	failure, ok := errors.AsType[*atclient.APIError](err)
+	if !ok {
+		if err == nil {
+			return nil
+		}
+		return []any{"error", redactHostText(err.Error())}
+	}
+	attrs := []any{"host_error", failure.Name, "host_status", failure.StatusCode}
+	if failure.Message != "" {
+		attrs = append(attrs, "host_message", redactHostText(failure.Message))
+	}
+	return attrs
+}
+
+var tokenLike = regexp.MustCompile(`[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9_+/=-]{40,}`)
+
+func redactHostText(text string) string {
+	text = strings.Join(strings.Fields(text), " ")
+	text = tokenLike.ReplaceAllString(text, "[redacted]")
+	if r := []rune(text); len(r) > 200 {
+		text = string(r[:200]) + "…"
+	}
+	return text
+}
+
+// stopFor stops authorization in state; cause is the host's refusal, if any.
+func (w *worker) stopFor(state string, cause error) error {
 	failure := &AuthorizationError{State: state}
 	w.mu.Lock()
 	previous := w.authorization
@@ -120,9 +158,9 @@ func (w *worker) stop(state string) error {
 	retry := w.retry
 	w.mu.Unlock()
 	if previous == state || state == authStateProviderUnavailable || state == authStateAuthorityUnavailable {
-		w.manager.log.Debug("space authorization failing", "space", w.ref.String(), "state", state, "retry_at", retry)
+		w.manager.log.Debug("space authorization failing", append([]any{"space", w.ref.String(), "state", state, "retry_at", retry}, hostCause(cause)...)...)
 	} else {
-		w.manager.log.Warn("space authorization stopped", "space", w.ref.String(), "from", previous, "state", state, "retry_at", retry)
+		w.manager.log.Warn("space authorization stopped", append([]any{"space", w.ref.String(), "from", previous, "state", state, "retry_at", retry}, hostCause(cause)...)...)
 	}
 	w.manager.sourceError(w.ref, failure)
 	w.manager.schedule(w.ref, due)
@@ -393,7 +431,7 @@ func (w *worker) acquire(parent context.Context) (retErr error) {
 			}
 		}
 		if !again || exchanges >= 5 {
-			return w.stop(state)
+			return w.stopFor(state, err)
 		}
 	}
 }
